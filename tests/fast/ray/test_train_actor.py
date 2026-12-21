@@ -425,6 +425,14 @@ class TestWeightUpdateOutputMerge:
 
         assert WeightUpdateOutput.merge(outputs) == WeightUpdateOutput(weight_version=5, failed_cell_ids=())
 
+    def test_weight_update_pending_is_ored_across_trainer_cells(self):
+        outputs = [
+            WeightUpdateOutput(weight_version=5, failed_cell_ids=(), weight_update_pending=False),
+            WeightUpdateOutput(weight_version=5, failed_cell_ids=(), weight_update_pending=True),
+        ]
+
+        assert WeightUpdateOutput.merge(outputs).weight_update_pending is True
+
     def test_the_failed_cell_ids_of_every_trainer_cell_are_concatenated(self):
         """A dropped id leaves an engine serving half-written weights in service."""
         outputs = [

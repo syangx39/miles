@@ -66,6 +66,16 @@ class RolloutRelatedConfig(BaseConfig):
             )
         ),
     ] = False
+    async_defer_admission_during_weight_update: A[
+        bool,
+        Arg(
+            help=(
+                "In --fully-async mode, pause submitting new prompt groups while a background weight update "
+                "(e.g. --tpu-sync-return-after-d2h) is still streaming and installing on rollout engines, "
+                "while continuing to harvest already in-flight groups and drain completed batches."
+            )
+        ),
+    ] = False
     # Sampling values reach the engine per request only: the built-in generate path sends them
     # itself and the session server fills fields an agent omits from its session's defaults.
     # They are never engine launch arguments: an engine shared by rollout and eval has no single default.

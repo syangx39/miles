@@ -179,6 +179,9 @@ class WeightUpdater:
     def wait_pending_sync(self) -> None:
         self.protocol.wait_pending_sync()
 
+    def wait_pending_sync_applied(self, timeout_s: float | None = None) -> bool:
+        return self.protocol.wait_pending_sync_applied(timeout_s=timeout_s)
+
     def verify_engine_version(self, rollout_engines: Sequence[SGLangApiClient], *, weight_version: int) -> None:
         if not rollout_engines:
             return

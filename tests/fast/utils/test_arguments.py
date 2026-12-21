@@ -5595,3 +5595,21 @@ class TestNonGpuWholeHostArgValidation:
         )
         ici_config, _ = parse_args_and_get_parser()
         assert ici_config.update_weight_transfer_mode == "ici"
+
+
+class TestAsyncDeferAdmissionValidation:
+    @pytest.mark.parametrize(
+        "extra,match",
+        [
+            (("--async-defer-admission-during-weight-update",), "requires --fully-async"),
+            (
+                ("--fully-async", "--colocate", "--async-defer-admission-during-weight-update"),
+                "not supported with --colocate",
+            ),
+        ],
+    )
+    def test_rejects_invalid_combinations(self, monkeypatch, extra, match):
+        from tests.fast.fixtures.args_fixtures import parse_fsdp_test_config
+
+        with pytest.raises(AssertionError, match=match):
+            parse_fsdp_test_config(*extra)

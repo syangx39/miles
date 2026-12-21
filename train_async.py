@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import time
 
 from miles.ray.checkpointer import CheckpointerContext, create_checkpointer
 from miles.ray.placement_group import create_components, create_trainer_handles, maybe_start_api_server, update_weights
@@ -88,19 +89,89 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
     # on every exit path the outstanding release lands before the executor's final audit and disposal
     disposer.add(settle_release)
 
+    pending_admission_resume: asyncio.Task | None = None
+    admission_paused = False
+
+    async def resume_admission() -> None:
+        nonlocal admission_paused
+        if not admission_paused:
+            return
+        await rollout_executor.set_admission_paused(False)
+        admission_paused = False
+
+    async def wait_and_resume_admission(weight_version: int | None, paused_at: float) -> None:
+        applied = False
+        try:
+            applied = await actor_model.wait_pending_weight_update_applied(timeout_s=args.update_weights_timeout)
+            if not applied:
+                logger.warning(
+                    "Timed out waiting for background weight update v%s to apply; reopening rollout admission",
+                    weight_version,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning(
+                "Failed waiting for background weight update v%s to apply; reopening rollout admission",
+                weight_version,
+                exc_info=True,
+            )
+        finally:
+            if admission_paused:
+                await resume_admission()
+                logger.info(
+                    "Resumed fully-async rollout admission after %.3fs (version=%s, applied=%s)",
+                    time.monotonic() - paused_at,
+                    weight_version,
+                    applied,
+                )
+
+    async def settle_admission_resume(*, cancel: bool = False, suppress_errors: bool = False) -> None:
+        nonlocal pending_admission_resume
+        task = pending_admission_resume
+        if task is not None:
+            if cancel and not task.done():
+                task.cancel()
+            try:
+                await (task if cancel else asyncio.shield(task))
+            except asyncio.CancelledError:
+                if not cancel:
+                    raise
+            except Exception:
+                if not suppress_errors:
+                    raise
+                logger.warning("Failed settling rollout admission resume", exc_info=True)
+            finally:
+                if pending_admission_resume is task and task.done():
+                    pending_admission_resume = None
+        try:
+            await resume_admission()
+        except Exception:
+            if not suppress_errors:
+                raise
+            logger.warning("Failed reopening rollout admission during cleanup", exc_info=True)
+
     async def settle_weight_update() -> None:
-        if args.tpu_sync_return_after_d2h:
-            await actor_model.wait_pending_weight_update()
+        failed = False
+        try:
+            if args.tpu_sync_return_after_d2h:
+                await actor_model.wait_pending_weight_update()
+        except BaseException:
+            failed = True
+            raise
+        finally:
+            await settle_admission_resume(cancel=failed, suppress_errors=failed)
 
     async def settle_weight_update_on_exit(succeeded: bool) -> None:
-        if not args.tpu_sync_return_after_d2h:
-            return
         try:
-            await actor_model.wait_pending_weight_update()
+            if args.tpu_sync_return_after_d2h:
+                await actor_model.wait_pending_weight_update()
         except Exception:
             if succeeded:
                 raise
             logger.exception("Failed to drain pending background weight update during error teardown")
+        finally:
+            await settle_admission_resume(cancel=not succeeded, suppress_errors=not succeeded)
 
     disposer.add_exit(settle_weight_update_on_exit)
 
@@ -209,7 +280,8 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
                 # sync generate before update weights to prevent update weight in the middle of generation
                 rollout_data_curr_ref = await rollout_data_next_future
                 rollout_data_next_future = None
-            await update_weights(
+            await settle_admission_resume()
+            update_output = await update_weights(
                 args,
                 actor_model,
                 rollout_executor,
@@ -217,6 +289,25 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
                 rollout_id=rollout_id,
                 export_dir=await checkpointer.engine_weights_export_dir(rollout_id),
             )
+            if (
+                args.fully_async
+                and args.async_defer_admission_during_weight_update
+                and update_output.weight_update_pending
+            ):
+                paused_at = time.monotonic()
+                admission_paused = True
+                try:
+                    await rollout_executor.set_admission_paused(True)
+                    logger.info(
+                        "Paused fully-async rollout admission during background weight update (version=%s)",
+                        update_output.weight_version,
+                    )
+                    pending_admission_resume = await eager_create_task(
+                        wait_and_resume_admission(update_output.weight_version, paused_at)
+                    )
+                except BaseException:
+                    await settle_admission_resume(cancel=True, suppress_errors=True)
+                    raise
             if defer_next_drain and not args.colocate:
                 rollout_data_next_future = await eager_create_task(prepare_and_generate(rollout_id + 1))
         if args.colocate:

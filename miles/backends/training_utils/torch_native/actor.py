@@ -483,7 +483,11 @@ class TorchNativeTrainRayActor(TrainRayActor):
         # only a colocated engine, which onloads its KV cache next, needs the memory the sync left cached
         if self.args.colocate:
             clear_memory()
-        return WeightUpdateOutput(weight_version=self._published_weight_version, failed_cell_ids=())
+        return WeightUpdateOutput(
+            weight_version=self._published_weight_version,
+            failed_cell_ids=(),
+            weight_update_pending=self.weight_updater.has_pending_sync,
+        )
 
 
 def _published_weight_version_path(directory: str, *, rollout_id: int) -> Path:

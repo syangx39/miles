@@ -693,6 +693,7 @@ def test_return_after_d2h_owns_session_and_overlaps_sync2() -> None:
         assert protocol.has_pending_sync is True
         assert created_ws[0].events == ["unbind", "bind", "d2h", "unbind"]
         assert transfer_started.wait(timeout=5.0), "background transfer did not start"
+        assert protocol.wait_pending_sync_applied(timeout_s=0.02) is False
         assert eng.weight_version == "1"  # background install has not finished yet
 
         # Starting Sync #3 must join Sync #2 before calling bind_weights().
@@ -703,6 +704,7 @@ def test_return_after_d2h_owns_session_and_overlaps_sync2() -> None:
         finally:
             join_release.cancel()
         assert protocol.has_pending_sync is False
+        assert protocol.wait_pending_sync_applied(timeout_s=0.0) is True
         assert ctrl.transfers[1]["skip_d2h"] is True
         assert eng.weight_version == "2"
         assert eng.session_events == [
@@ -1116,6 +1118,8 @@ def test_tpu_sync_return_after_d2h_background_transfer_timeout_surfaces_on_wait(
         ctrl.start_transfer = _timeout_start_transfer
         _run_sync(protocol, buckets, version=2)
         assert protocol.has_pending_sync is True
+        # Timeout in the background worker must still unblock wait_pending_sync_applied without swallowing _bg_error.
+        assert protocol.wait_pending_sync_applied(timeout_s=5.0) is True
 
         with pytest.raises(RanksFailedError) as exc_info:
             protocol.wait_pending_sync()

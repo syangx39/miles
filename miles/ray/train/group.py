@@ -541,6 +541,26 @@ class TrainerController:
             return
         await self._execute_first_alive("wait_pending_weight_update", timeout=self.args.update_weights_timeout)
 
+    async def wait_pending_weight_update_applied(self, timeout_s: float | None = None) -> bool:
+        """Wait until any background weight transfer finishes applying on rollout engines (or fails)."""
+        alive_cells = [cell for cell in self._cells if cell.is_alive]
+        if not alive_cells:
+            return False
+        effective_timeout = self.args.update_weights_timeout if timeout_s is None else timeout_s
+        rpc_timeout = None if effective_timeout is None else effective_timeout + 30.0
+        results = await asyncio.gather(
+            *[
+                cell.execute(
+                    "wait_pending_weight_update_applied",
+                    kill_on_failure=False,
+                    timeout=rpc_timeout,
+                    timeout_s=effective_timeout,
+                )
+                for cell in alive_cells
+            ]
+        )
+        return all(all(cell_results) for cell_results in results)
+
     async def _update_weights_on_first_alive_cell(
         self, info: UpdatableEngines, *, debug_weight_update_id: str, rollout_id: int | None, export_dir: str | None
     ) -> WeightUpdateOutput:

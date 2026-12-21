@@ -578,6 +578,11 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
         self._weight_versions_of_model_id[trainer_model_id] = weight_version
         self._rollouts_since_publish_of_model_id[trainer_model_id] = 0
 
+    # async but never awaits: runs on the rollout event loop atomically with the async producer loop
+    async def set_admission_paused(self, paused: bool) -> None:
+        if not self.use_legacy_rollout_v1 and self.generate_rollout is not None:
+            self.generate_rollout.set_admission_paused(paused)
+
     def set_train_parallel_config(
         self, config: TrainParallelConfig | None, trainer_model_id: str | None = None
     ) -> None:

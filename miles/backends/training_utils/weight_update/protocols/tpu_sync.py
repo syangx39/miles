@@ -145,6 +145,8 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
         self._cached_dst_cell_ids: tuple[str, ...] | None = None
         self._has_pending_sync = False
         self._bg_thread: threading.Thread | None = None
+        self._bg_done_event = threading.Event()
+        self._bg_done_event.set()
         self._bg_error: BaseException | None = None
         self._bg_timings: dict[str, float] = {}
         self._bg_dst_cell_ids: tuple[str, ...] | None = None
@@ -153,6 +155,9 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
     @property
     def has_pending_sync(self) -> bool:
         return self._has_pending_sync
+
+    def wait_pending_sync_applied(self, timeout_s: float | None = None) -> bool:
+        return self._bg_done_event.wait(timeout=timeout_s)
 
     def connect(
         self,
@@ -421,6 +426,8 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
         self._bg_error = None
         self._bg_timings = {}
         self._bg_dst_cell_ids = None
+        done_event = threading.Event()
+        self._bg_done_event = done_event
 
         def _worker() -> None:
             t_bg0 = time.perf_counter()
@@ -451,9 +458,15 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
                 self._bg_error = exc
                 self._bg_dst_cell_ids = None
                 logger.error("[tpu-sync] sync#%d background transfer failed: %s", sync_uuid, exc, exc_info=True)
+            finally:
+                done_event.set()
 
         thread = threading.Thread(target=_worker, name=f"tpu-sync-bg-{sync_uuid}", daemon=True)
-        thread.start()
+        try:
+            thread.start()
+        except BaseException:
+            done_event.set()
+            raise
         self._bg_thread = thread
 
     def _join_bg_transfer(self) -> None:

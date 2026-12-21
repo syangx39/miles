@@ -69,7 +69,7 @@ class TestRolloutExecutorLifecycleRpc:
         )
         worker.data_source = SimpleNamespace(load=load_state)
         specs = collect_rpc_method_specs(RolloutExecutor)
-        assert specs["load"].is_async and specs["save"].is_async
+        assert specs["load"].is_async and specs["save"].is_async and specs["set_admission_paused"].is_async
         executor = RpcCallExecutor(worker=worker, specs=specs)
         recorder = OutcomeRecorder()
 

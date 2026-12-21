@@ -19,6 +19,7 @@ from miles.backends.megatron_utils.megatron_config import MegatronTrainerConfig
 from miles.backends.training_utils.types import TrainStepOutcome, TrainStepOutput
 from miles.ray import placement_group as placement_group_mod
 from miles.ray import wiring
+from miles.ray.train_actor import WeightUpdateOutput
 from miles.utils import object_store
 from miles.utils.async_utils import with_disposer
 from miles.utils.data import RolloutDataPack
@@ -554,3 +555,137 @@ class TestOutputStoreRelease:
             await asyncio.wait_for(driver, timeout=10)
 
         assert events.index("release_done:0") < events.index("executor_dispose")
+
+
+class TestDeferredAdmissionDuringWeightUpdate:
+    async def test_pauses_before_drain_and_resumes_when_applied_while_training(self, monkeypatch: pytest.MonkeyPatch):
+        events: list[str] = []
+        args = _make_args(
+            fully_async=True,
+            async_defer_admission_during_weight_update=True,
+            num_rollout=2,
+            update_weights_interval=1,
+        )
+        components = _install_driver_fakes(monkeypatch, args, events)
+        applied_gate = asyncio.Event()
+        wait_started = asyncio.Event()
+        train1_gate = asyncio.Event()
+
+        async def update_weights(_a, _m, _e, _ic, *, rollout_id=None, export_dir=None) -> WeightUpdateOutput:
+            events.append(f"update_weights:{rollout_id}")
+            return WeightUpdateOutput(
+                weight_version=1 if rollout_id is None else rollout_id + 2,
+                failed_cell_ids=(),
+                weight_update_pending=rollout_id == 0,
+            )
+
+        async def set_admission_paused(paused: bool) -> None:
+            events.append(f"admission_paused:{paused}")
+
+        async def wait_applied(*, timeout_s=None) -> bool:
+            events.append("wait_applied_start")
+            wait_started.set()
+            await applied_gate.wait()
+            events.append("wait_applied_done")
+            return True
+
+        orig_train = components.actor_model.train
+
+        async def gated_train(rollout_id: int, rollout_data: Any, external_data: Any = None) -> Any:
+            if rollout_id == 1:
+                events.append("actor_train_enter:1")
+                await train1_gate.wait()
+            return await orig_train(rollout_id, rollout_data, external_data)
+
+        monkeypatch.setattr(train_async_driver, "update_weights", update_weights)
+        components.rollout_executor.set_admission_paused = FakeRemoteMethod(set_admission_paused)
+        components.actor_model.wait_pending_weight_update_applied = FakeRemoteMethod(wait_applied)
+        components.actor_model.train = gated_train
+
+        driver = asyncio.create_task(with_disposer(train_async_driver.train, _startup_info(args)))
+        await asyncio.wait_for(wait_started.wait(), timeout=5)
+        while "actor_train_enter:1" not in events:
+            await asyncio.sleep(0.01)
+
+        # Paused strictly before next drain, and stays paused while step 1 trains.
+        assert (
+            events.index("update_weights:0") < events.index("admission_paused:True") < events.index("generate_start:1")
+        )
+        assert "admission_paused:False" not in events
+
+        # Reopens immediately when background sync applies, before step 1 finishes training.
+        applied_gate.set()
+        while "admission_paused:False" not in events:
+            await asyncio.sleep(0.01)
+        assert "actor_train:1" not in events
+
+        train1_gate.set()
+        await asyncio.wait_for(driver, timeout=5)
+        assert events.count("admission_paused:True") == 1
+        assert events.count("admission_paused:False") == 1
+
+    async def test_default_flag_off_never_touches_admission(self, monkeypatch: pytest.MonkeyPatch):
+        events: list[str] = []
+        args = _make_args(fully_async=True, num_rollout=2, update_weights_interval=1)
+        components = _install_driver_fakes(monkeypatch, args, events)
+
+        async def update_weights(_a, _m, _e, _ic, *, rollout_id=None, export_dir=None) -> WeightUpdateOutput:
+            return WeightUpdateOutput(weight_version=1, failed_cell_ids=(), weight_update_pending=True)
+
+        async def set_admission_paused(paused: bool) -> None:
+            events.append(f"admission_paused:{paused}")
+
+        monkeypatch.setattr(train_async_driver, "update_weights", update_weights)
+        components.rollout_executor.set_admission_paused = FakeRemoteMethod(set_admission_paused)
+
+        await with_disposer(train_async_driver.train, _startup_info(args))
+        assert "admission_paused:True" not in events
+        assert "admission_paused:False" not in events
+
+    @pytest.mark.parametrize("failure_mode", ["timeout", "rpc_error", "train_error"])
+    async def test_reopens_admission_on_wait_timeout_rpc_error_or_train_failure(
+        self, monkeypatch: pytest.MonkeyPatch, failure_mode: str
+    ):
+        events: list[str] = []
+        args = _make_args(
+            fully_async=True,
+            async_defer_admission_during_weight_update=True,
+            num_rollout=2,
+            update_weights_interval=1,
+        )
+        components = _install_driver_fakes(monkeypatch, args, events)
+
+        async def update_weights(_a, _m, _e, _ic, *, rollout_id=None, export_dir=None) -> WeightUpdateOutput:
+            return WeightUpdateOutput(weight_version=1, failed_cell_ids=(), weight_update_pending=rollout_id == 0)
+
+        async def set_admission_paused(paused: bool) -> None:
+            events.append(f"admission_paused:{paused}")
+
+        async def wait_applied(*, timeout_s=None) -> bool:
+            if failure_mode == "timeout":
+                return False
+            if failure_mode == "rpc_error":
+                raise RuntimeError("wait rpc failed")
+            await asyncio.Future()
+            return True
+
+        orig_train = components.actor_model.train
+
+        async def maybe_fail_train(rollout_id: int, rollout_data: Any, external_data: Any = None) -> Any:
+            if failure_mode == "train_error" and rollout_id == 1:
+                raise RuntimeError("train boom")
+            return await orig_train(rollout_id, rollout_data, external_data)
+
+        monkeypatch.setattr(train_async_driver, "update_weights", update_weights)
+        components.rollout_executor.set_admission_paused = FakeRemoteMethod(set_admission_paused)
+        components.actor_model.wait_pending_weight_update_applied = FakeRemoteMethod(wait_applied)
+        components.actor_model.train = maybe_fail_train
+
+        if failure_mode == "train_error":
+            with pytest.raises(RuntimeError, match="train boom"):
+                await asyncio.wait_for(with_disposer(train_async_driver.train, _startup_info(args)), timeout=5)
+        else:
+            await asyncio.wait_for(with_disposer(train_async_driver.train, _startup_info(args)), timeout=5)
+
+        assert events.count("admission_paused:True") == 1
+        assert events.count("admission_paused:False") == 1

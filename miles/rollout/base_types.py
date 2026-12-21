@@ -115,6 +115,10 @@ class BaseRolloutFn(abc.ABC):
     async def dispose(self) -> None:
         return None
 
+    def set_admission_paused(self, paused: bool) -> None:
+        """Pause or resume submitting new prompt groups while letting in-flight work finish (no-op when unsupported)."""
+        return None
+
 
 @dataclass(frozen=True)
 class GenerateFnInput:

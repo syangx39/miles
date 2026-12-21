@@ -1967,6 +1967,10 @@ def miles_validate_args(args):
             args.update_weight_transfer_mode == "tpu-sync"
         ), "--tpu-sync-return-after-d2h requires --update-weight-transfer-mode tpu-sync."
 
+    if args.async_defer_admission_during_weight_update:
+        assert args.fully_async, "--async-defer-admission-during-weight-update requires --fully-async."
+        assert not args.colocate, "--async-defer-admission-during-weight-update is not supported with --colocate."
+
     if args.update_weight_transfer_mode == "ici":
         assert (
             args.train_backend == "torchtitan"

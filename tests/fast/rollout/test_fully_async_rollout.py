@@ -1771,6 +1771,60 @@ class TestInFlightBudget:
         await _settle()
         assert source.num_get_calls > 1
 
+    async def test_admission_pause_blocks_new_submissions_while_harvesting_inflight_and_draining(
+        self, monkeypatch
+    ) -> None:
+        """PR 2a-1: pausing admission must stop new prompts (even across _drain/_recycle/_drop_unused)
+        without stalling in-flight tasks, and reopening from empty active must wake immediately."""
+        generate = _GatedGenerate()
+        source = FakeDataSource()
+        args = make_args(
+            rollout_batch_size=1,
+            async_max_concurrent_samples=4,
+            n_samples_per_prompt=2,
+            rollout_submission_granularity="group",
+            async_data_buffer_capacity_factor=4.0,
+        )
+        fn = make_fn(monkeypatch, args, source, generate=generate)
+
+        step0 = asyncio.create_task(fn(train_input(rollout_id=0, weight_version=1)))
+        await _settle()
+        assert source.num_get_calls == 2  # groups 0 and 1 in flight
+
+        # Pause admission before either in-flight group finishes.
+        fn.set_admission_paused(True)
+        # Group 0 finishes -> must still be harvested into _output so step0 completes, without submitting group 2.
+        generate.release(0)
+        assert len((await asyncio.wait_for(step0, timeout=2.0)).samples) == 1
+        await _settle()
+        assert source.num_get_calls == 2
+
+        # Group 1 finishes while paused -> harvested into _output, active is now empty, still no new submission.
+        generate.release(1)
+        await _settle()
+        assert source.num_get_calls == 2
+
+        # Draining, recycling, and dropping unused all poke _admission_changed, yet must not bypass the pause.
+        step1 = asyncio.create_task(fn(train_input(rollout_id=1, weight_version=2)))
+        assert len((await asyncio.wait_for(step1, timeout=2.0)).samples) == 1
+        fn._recycle(make_group(99), data_buffer.UnusedReason.STALE)
+        fn._drop_unused(make_group(100), data_buffer.UnusedReason.ABORTED)
+        await _settle()
+        assert source.num_get_calls == 2
+        assert len(fn._retry_buffer) == 1
+
+        # Start step2 with empty buffer and empty active while paused -> blocks until admission reopens.
+        step2 = asyncio.create_task(fn(train_input(rollout_id=2, weight_version=2)))
+        await _settle()
+        assert not step2.done()
+        assert source.num_get_calls == 2
+
+        fn.set_admission_paused(False)
+        generate.release_all()
+        await asyncio.wait_for(step2, timeout=2.0)
+        assert len(fn._retry_buffer) == 0
+        await fn.dispose()
+
     async def test_every_submitted_group_is_reported_to_the_submission_scheduler(self, monkeypatch) -> None:
         """The scheduler paces on the samples it was told about, and an unreported group is free capacity."""
         group = make_group(7)

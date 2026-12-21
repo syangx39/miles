@@ -109,6 +109,14 @@ class WeightTransferProtocol(ABC):
     def wait_pending_sync(self) -> None:  # noqa: B027 — optional hook
         """Block until any background weight transfer settles and surface its errors across all ranks."""
 
+    def wait_pending_sync_applied(self, timeout_s: float | None = None) -> bool:
+        """Wait until any background transfer finishes applying on rollout engines (or fails).
+
+        Safe to call concurrently with training from an isolated RPC concurrency group: unlike
+        ``wait_pending_sync()``, this runs no collective and does not clear or raise background errors.
+        """
+        return True
+
     def pop_metrics(self) -> dict[str, float]:
         metrics, self.update_weight_metrics = self.update_weight_metrics, {}
         return metrics

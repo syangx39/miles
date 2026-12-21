@@ -297,7 +297,24 @@ class TestConcurrencyGroups:
         args = _make_args(use_fault_tolerance=True)
         (spec,) = specs_trainer(args)
 
-        assert spec.concurrency_groups == {"heartbeat_status": 1, "default": 1, "fault_injector": 1, "kill_self": 1}
+        assert spec.concurrency_groups == {
+            "heartbeat_status": 1,
+            "default": 1,
+            "fault_injector": 1,
+            "kill_self": 1,
+            "weight_update_sync": 1,
+        }
+
+    def test_async_defer_admission_with_tpu_sync_enables_concurrency_groups(self):
+        """Waiting for a background weight update must not queue behind the active train() step."""
+        args = _make_args(
+            fully_async=True,
+            async_defer_admission_during_weight_update=True,
+            tpu_sync_return_after_d2h=True,
+        )
+        (spec,) = specs_trainer(args)
+
+        assert spec.concurrency_groups == TRAINER_CONCURRENCY_GROUPS
 
     def test_a_run_without_fault_tolerance_gets_a_plain_actor(self):
         """A threaded trainer actor runs NCCL setup off the main thread and deadlocked a non-FT run."""

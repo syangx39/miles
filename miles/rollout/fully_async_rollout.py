@@ -91,6 +91,7 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
         self._curr_kv_cache_namespace: str | None = None
         self._producer_resumed = asyncio.Event()
         self._producer_resumed.set()
+        self._admission_paused = False
         self._admission_changed = asyncio.Event()
         default_buffer_cls = DefaultMultiDataBuffer if self.args.raw_megatron.is_multi_policy else DefaultDataBuffer
         buffer_cls = load_function(self.args.custom_async_data_buffer_path) or default_buffer_cls
@@ -123,6 +124,14 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
         if (worker := self._worker) is None:
             return
         await _end_worker(worker)
+
+    def set_admission_paused(self, paused: bool) -> None:
+        """Block only new prompt-group submissions; in-flight tasks still finish and drains proceed."""
+        if self._admission_paused == paused:
+            return
+        self._admission_paused = paused
+        if not paused:
+            self._admission_changed.set()
 
     async def _call_eval(self, input: RolloutFnEvalInput) -> RolloutFnOutput:
         if input.generate_state is not None:
@@ -178,9 +187,9 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
         while True:
             await self._producer_resumed.wait()
             self._admission_changed.clear()
-            while (admits := self._output.admits(in_flight=len(active))) and self._scheduler.has_capacity(
-                pending_groups=len(active), group_budget=self._max_in_flight_groups()
-            ):
+            while (
+                admits := not self._admission_paused and self._output.admits(in_flight=len(active))
+            ) and self._scheduler.has_capacity(pending_groups=len(active), group_budget=self._max_in_flight_groups()):
                 active.add(self._submit_one_group())
             if admits:
                 done, active = await self._scheduler.wait_for_progress(active)
