@@ -177,6 +177,11 @@ class DefaultDataBuffer(DataBuffer):
             f"one get asks for, so --async-data-buffer-capacity-factor must be at least 1.0"
         )
 
+        assert args.async_staleness_metric in (
+            "oldest",
+            "token_weighted",
+        ), f"unsupported --async-staleness-metric: {args.async_staleness_metric!r}"
+
         self._unused_handler_fn = input.unused_handler_fn
         self._dynamic_filter = load_function(args.dynamic_sampling_filter_path)
         self._cond = asyncio.Condition()
@@ -278,13 +283,27 @@ class DefaultDataBuffer(DataBuffer):
 
     def _drop_stale(self, current_version: int | None) -> None:
         limit = self._args.max_weight_staleness
+        if limit is None:
+            return
+        metric = self._args.async_staleness_metric
         kept: list[DataBufferInput] = []
         for entry in self._buffer:
-            staleness = group_staleness(entry.group, current_version)
-            if limit is None or staleness is None or staleness <= limit:
+            version_stats = group_weight_version_stats(entry.group)
+            oldest_lag = version_stats.oldest_lag(current_version)
+            if metric == "token_weighted":
+                token_weighted_lag = version_stats.token_weighted_lag(current_version)
+                staleness: int | float | None = oldest_lag if token_weighted_lag is None else token_weighted_lag
+            else:
+                staleness = oldest_lag
+            if staleness is None or staleness <= limit:
                 kept.append(entry)
             else:
-                logger.info(f"Filtered stale group ({staleness=} > max={limit})")
+                if metric == "token_weighted":
+                    logger.info(
+                        f"Filtered stale group (token_weighted_staleness={staleness:.2f} > max={limit}, {oldest_lag=})"
+                    )
+                else:
+                    logger.info(f"Filtered stale group ({staleness=} > max={limit})")
                 self._metric_stale_groups += 1
                 record_dropped_samples([entry.prompt_group, entry.group])
                 self._unused_handler_fn(entry.prompt_group, UnusedReason.STALE)

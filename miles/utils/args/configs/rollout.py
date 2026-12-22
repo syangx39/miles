@@ -605,6 +605,20 @@ class RolloutRelatedRolloutOnlyConfig(BaseConfig):
             )
         ),
     ] = None
+    async_staleness_metric: A[
+        str,
+        Arg(
+            choices=["oldest", "token_weighted"],
+            help=(
+                "How a group's staleness is compared against --max-weight-staleness in fully async mode: "
+                "'oldest' (default) uses the gap to the group's oldest generated token; "
+                "'token_weighted' uses the token-weighted average lag across generated tokens (falling back "
+                "to 'oldest' only when all numeric version spans are zero-length), keeping long trajectories "
+                "whose majority of tokens are fresh even if their earliest tokens predate the threshold. "
+                "Monitoring metrics avg_staleness/max_staleness still report oldest_lag."
+            ),
+        ),
+    ] = "oldest"
     async_submit_within_staleness: A[
         bool,
         Arg(

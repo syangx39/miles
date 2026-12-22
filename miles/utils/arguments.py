@@ -2264,6 +2264,12 @@ def miles_validate_args(args):
             )
         args.global_batch_size = global_batch_size
 
+    if args.async_staleness_metric != "oldest":
+        assert args.fully_async, "--async-staleness-metric requires --fully-async"
+        assert (
+            args.max_weight_staleness is not None and args.max_weight_staleness >= 0
+        ), "--async-staleness-metric requires --max-weight-staleness >= 0"
+
     if args.async_submit_within_staleness:
         assert (
             args.fully_async and args.max_weight_staleness is not None and args.max_weight_staleness >= 0

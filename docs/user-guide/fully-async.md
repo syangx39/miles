@@ -213,7 +213,8 @@ Staleness control decides which of those groups training is allowed to see:
 
 | Flag | Effect |
 |---|---|
-| `--max-weight-staleness` | Maximum gap between a group's oldest weight version and the current engine version. Unset by default, which disables the filter |
+| `--max-weight-staleness` | Maximum gap between a group's staleness metric and the current engine version. Unset by default, which disables the filter |
+| `--async-staleness-metric` | Metric compared against `--max-weight-staleness`: `oldest` (default, oldest generated token) or `token_weighted` (token-weighted average lag across generated tokens; falls back to `oldest` only when all numeric version spans are zero-length). `avg_staleness` and `max_staleness` always continue to report `oldest_lag` so the oldest-token tail stays visible |
 | `--async-unused-samples-handler` | What happens to a group training does not use, either aborted or too stale. The default `drop` discards it; `retry` recycles its prompts into the data source for regeneration. Dynamic-filter rejects are always dropped |
 | `--async-submit-within-staleness` | Also applies `--max-weight-staleness N` when the worker submits a group, instead of only when the trainer takes it. Off by default |
 

@@ -5626,3 +5626,18 @@ class TestNonGpuWholeHostArgValidation:
         )
         ici_config, _ = parse_args_and_get_parser()
         assert ici_config.update_weight_transfer_mode == "ici"
+
+
+class TestAsyncStalenessMetricValidation:
+    @pytest.mark.parametrize(
+        "extra,match",
+        [
+            (("--async-staleness-metric", "token_weighted"), "requires --fully-async"),
+            (("--fully-async", "--async-staleness-metric", "token_weighted"), "requires --max-weight-staleness >= 0"),
+        ],
+    )
+    def test_rejects_invalid_combinations(self, extra, match):
+        from tests.fast.fixtures.args_fixtures import parse_fsdp_test_config
+
+        with pytest.raises(AssertionError, match=match):
+            parse_fsdp_test_config(*extra)

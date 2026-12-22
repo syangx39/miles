@@ -100,6 +100,7 @@ def _make_args() -> Namespace:
         Namespace(
             async_data_buffer_capacity_factor=1.0,
             async_data_buffer_selection="fifo",
+            async_staleness_metric="oldest",
             custom_async_data_buffer_path_per_model=None,
             dynamic_sampling_filter_path=None,
             max_weight_staleness=None,
@@ -161,6 +162,7 @@ def _make_single_policy_args(**overrides) -> Namespace:
     defaults = dict(
         async_data_buffer_capacity_factor=1000.0,
         async_data_buffer_selection="fifo",
+        async_staleness_metric="oldest",
         dynamic_sampling_filter_path=None,
         enable_sample_ownership_checker=False,
         max_weight_staleness=None,
@@ -336,8 +338,67 @@ class TestStalenessFiltering:
         await _get_one(under_test.buffer, current_version=20)
         assert under_test.buffer.get_metrics()["rollout/fully_async/buffer_max_staleness"] == 12
 
+    # ============================== batched get ===============================
 
-# ============================== batched get ===============================
+    async def test_token_weighted_staleness_keeps_mostly_fresh_long_groups_and_preserves_oldest_lag_metrics(
+        self, caplog
+    ) -> None:
+        """With token_weighted, groups with old leading tokens but fresh majority are kept, while metrics still expose oldest_lag."""
+
+        def _group(group_index: int, spans: list[WeightVersionSpan]) -> list[Sample]:
+            return [
+                Sample(
+                    group_index=group_index,
+                    index=group_index,
+                    prompt=f"p{group_index}",
+                    response="r",
+                    response_length=sum(s.abs_end - s.abs_start for s in spans),
+                    reward=1.0,
+                    status=Sample.Status.COMPLETED,
+                    weight_versions=[WeightVersionsPerCall(spans=spans)],
+                )
+            ]
+
+        # At current_version=10, limit=3:
+        # 1) oldest_lag=5 > 3, token_weighted_lag = 1.4 <= 3 -> kept under token_weighted, dropped under oldest
+        mostly_fresh = _group(1, [WeightVersionSpan("5", 0, 1), WeightVersionSpan("9", 1, 10)])
+        # 2) oldest_lag=6 > 3, token_weighted_lag = 3.0 <= 3 -> exact boundary, kept under token_weighted
+        at_limit = _group(2, [WeightVersionSpan("4", 0, 1), WeightVersionSpan("10", 1, 2)])
+        # 3) oldest_lag=5 > 3, token_weighted_lag = 4.2 > 3 -> dropped under both
+        mostly_old = _group(3, [WeightVersionSpan("5", 0, 4), WeightVersionSpan("9", 4, 5)])
+        # 4) zero-length span at v1: token_weighted_lag=None -> falls back to oldest_lag=9 > 3 -> dropped
+        zero_span = _group(4, [WeightVersionSpan("1", 0, 0)])
+        fresh = _group(5, [WeightVersionSpan("10", 0, 5)])
+
+        # Default oldest drops all 4.
+        oldest_buf = _make_buffer(max_weight_staleness=3, async_data_buffer_capacity_factor=5.0)
+        for g in (mostly_fresh, at_limit, mostly_old, zero_span, fresh):
+            await _put(oldest_buf.buffer, g)
+        assert (await _get_one(oldest_buf.buffer, current_version=10)).group is fresh
+        assert oldest_buf.buffer.get_metrics()["rollout/fully_async/stale_groups_filtered"] == 4
+
+        # token_weighted keeps mostly_fresh and at_limit, drops mostly_old and zero_span.
+        tw_buf = _make_buffer(
+            max_weight_staleness=3,
+            async_staleness_metric="token_weighted",
+            async_data_buffer_capacity_factor=5.0,
+        )
+        for g in (mostly_fresh, at_limit, mostly_old, zero_span, fresh):
+            await _put(tw_buf.buffer, g)
+        with caplog.at_level(logging.INFO, logger="miles.rollout.fully_async_data_buffer"):
+            taken = await tw_buf.buffer.get(num_groups=3, current_version=10)
+        assert [e.group for e in taken] == [mostly_fresh, at_limit, fresh]
+        metrics = tw_buf.buffer.get_metrics()
+        assert metrics["rollout/fully_async/stale_groups_filtered"] == 2
+        # avg_staleness / max_staleness continue reporting oldest_lag so the oldest-token tail stays visible.
+        assert metrics["rollout/fully_async/max_staleness"] == 6
+        assert metrics["rollout/fully_async/avg_staleness"] == pytest.approx((5 + 6 + 0) / 3)
+        assert "token_weighted_staleness=4.20 > max=3, oldest_lag=5" in caplog.text
+        assert "token_weighted_staleness=9.00 > max=3, oldest_lag=9" in caplog.text
+
+    def test_invalid_async_staleness_metric_is_rejected(self) -> None:
+        with pytest.raises(AssertionError, match="unsupported --async-staleness-metric"):
+            _make_buffer(async_staleness_metric="bogus")
 
 
 class TestBatchedGet:
