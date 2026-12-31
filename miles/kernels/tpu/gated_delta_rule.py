@@ -197,9 +197,8 @@ def gated_delta_rule(
     of one segment, so they never exceed 1; the state crosses chunks in a scan.
     """
     seq_len, num_heads, key_dim = v_THV.shape[0], v_THV.shape[1], q_THK.shape[-1]
-    # each query/key head serves a run of consecutive value heads
-    q_THK = q_THK.repeat_interleave(num_heads // q_THK.shape[1], dim=1)
-    k_THK = k_THK.repeat_interleave(num_heads // k_THK.shape[1], dim=1)
+    num_key_heads = q_THK.shape[1]
+    groups = num_heads // num_key_heads
     pad = (-seq_len) % chunk_size
 
     def chunked(x: torch.Tensor) -> torch.Tensor:
@@ -207,8 +206,16 @@ def gated_delta_rule(
         x = F.pad(x.float(), (0, 0) * (x.dim() - 1) + (0, pad))
         return x.unflatten(0, (-1, chunk_size)).movedim(2, 0)
 
-    q = chunked(_l2norm(q_THK.float())) * key_dim**-0.5
-    k = chunked(_l2norm(k_THK.float()))
+    def _expand_heads(x: torch.Tensor) -> torch.Tensor:
+        if groups == 1:
+            return x
+        return x[:, None].expand(num_key_heads, groups, *x.shape[1:]).reshape(num_heads, *x.shape[1:])
+
+    # Normalize (and for scalar-decay GDN, form kk/qk) on unexpanded key heads before GQA broadcast.
+    q_base = chunked(_l2norm(q_THK.float())) * key_dim**-0.5
+    k_base = chunked(_l2norm(k_THK.float()))
+    q = _expand_heads(q_base)
+    k = _expand_heads(k_base)
     v = chunked(v_THV)
     beta = chunked(beta_TH)
     seg = F.pad(segment_ids, (0, pad), value=-1).unflatten(0, (-1, chunk_size))  # [N, C]
@@ -237,8 +244,16 @@ def gated_delta_rule(
     else:
         prefix = _segment_cumsum(chunked(g_TH), seg).contiguous()
         decay = torch.where(in_segment_causal, prefix[..., :, None] - prefix[..., None, :], -torch.inf).exp()
-        a_kk = (k @ k.mT) * decay
-        a_qk = (q @ k.mT) * decay
+        k_base_t = k_base.mT
+        kk = k_base @ k_base_t
+        qk = q_base @ k_base_t
+        if groups == 1:
+            a_kk = kk * decay
+            a_qk = qk * decay
+        else:
+            decay_g = decay.unflatten(0, (num_key_heads, groups))
+            a_kk = (kk[:, None] * decay_g).flatten(0, 1)
+            a_qk = (qk[:, None] * decay_g).flatten(0, 1)
         g = prefix[..., None]
 
     transform = _UnitLowerInverse.apply(-a_kk.tril(-1) * beta[..., None])
@@ -246,14 +261,15 @@ def gated_delta_rule(
     # With zero initial state and no successor, only the within-chunk term contributes.
     if seq_len <= chunk_size:
         return (a_qk @ u).flatten(1, 2).movedim(0, 1)[:seq_len].to(v_THV.dtype)
-    w = transform @ (k * (beta[..., None] * g.exp()))
+    g_exp = g.exp()
+    w = transform @ (k * (beta[..., None] * g_exp))
 
     # tokens continuing the carried state's segment read it; the chunk's last segment writes it
     reads_state = (seg == prev_seg[:, None]).float()[..., None]  # [N, C, 1]
     writes_state = seg == seg[:, -1:]
     state_survives = (seg[:, -1] == prev_seg).float()  # [N]
     w_from_state = w * reads_state
-    q_from_state = q * g.exp() * reads_state
+    q_from_state = q * g_exp * reads_state
     # Earlier segments now have independent sums. Mask before exp to avoid inf * 0 at a reset.
     to_last = torch.where(writes_state[..., None], g[..., -1:, :] - g, -torch.inf)
     k_to_last_T = (k * to_last.exp()).mT
